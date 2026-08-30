@@ -382,11 +382,12 @@ class ClaudeCodeProvider(BaseProvider):
                 tmp_dir = CAO_HOME_DIR / "tmp"
                 tmp_dir.mkdir(parents=True, exist_ok=True)
                 prompt_file = tmp_dir / f"{self.terminal_id}.prompt"
-                prompt_file.write_text(system_prompt, encoding="utf-8")
-                try:
-                    prompt_file.chmod(0o600)
-                except OSError:
-                    pass
+                # Create with 0600 already set, rather than write-then-chmod: the
+                # latter leaves the prompt readable for the window between the two
+                # calls, and a swallowed chmod failure left it readable for good.
+                fd = os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(system_prompt)
                 command_parts.extend(
                     ["--append-system-prompt-file", self._translate_path(str(prompt_file), profile)]
                 )

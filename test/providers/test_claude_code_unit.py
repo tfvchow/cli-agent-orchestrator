@@ -1425,6 +1425,24 @@ class TestClaudeCodeProviderMisc:
         assert "--append-system-prompt-file" in command
 
     @patch("cli_agent_orchestrator.providers.claude_code.load_agent_profile")
+    def test_system_prompt_file_is_created_0600(self, mock_load, tmp_path):
+        """The prompt file must never exist at wider-than-0600, not even briefly."""
+        mock_profile = MagicMock()
+        mock_profile.model = None
+        mock_profile.system_prompt = "secret system prompt"
+        mock_profile.mcpServers = None
+        mock_profile.permissionMode = None
+        mock_load.return_value = mock_profile
+
+        provider = ClaudeCodeProvider("test-perm", "sess", "win", "test-agent")
+        with patch("cli_agent_orchestrator.providers.claude_code.CAO_HOME_DIR", tmp_path):
+            provider._build_claude_command()
+
+        prompt_file = tmp_path / "tmp" / "test-perm.prompt"
+        assert stat.S_IMODE(prompt_file.stat().st_mode) == 0o600
+        assert prompt_file.read_text(encoding="utf-8") == "secret system prompt"
+
+    @patch("cli_agent_orchestrator.providers.claude_code.load_agent_profile")
     def test_build_command_mcp_injects_terminal_id(self, mock_load):
         """Test that _build_claude_command injects CAO_TERMINAL_ID into MCP server env."""
         mock_profile = MagicMock()
