@@ -481,8 +481,8 @@ class ClaudeCodeProvider(BaseProvider):
             settings: dict = {}
             existing_mode: Optional[int] = None
             if settings_path.exists():
-                existing_mode = stat.S_IMODE(os.stat(settings_path).st_mode)
                 try:
+                    existing_mode = stat.S_IMODE(os.stat(settings_path).st_mode)
                     with open(settings_path) as f:
                         settings = json.load(f)
                 except (json.JSONDecodeError, OSError):

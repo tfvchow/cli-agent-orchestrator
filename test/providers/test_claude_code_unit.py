@@ -2014,6 +2014,39 @@ class TestClaudeCodeProviderSettings:
         # Original settings preserved
         assert result["permissions"] == {"allow": []}
 
+    def test_ensure_skip_bypass_prompt_survives_stat_failure(self, tmp_path):
+        """An OSError from the mode probe follows the existing fallback, not the caller.
+
+        The probe reads the existing file's mode; when it fails the write must
+        still proceed (defaulting to 0600), the same way an unreadable/corrupt
+        settings file already degrades.
+        """
+        settings_file = tmp_path / ".claude" / "settings.json"
+        settings_file.parent.mkdir(parents=True)
+        settings_file.write_text(json.dumps({"permissions": {"allow": []}}))
+
+        # S_IMODE is called only on the mode-probe line, so failing it exercises
+        # exactly that line without disturbing exists()/open()/replace().
+        with (
+            patch("cli_agent_orchestrator.providers.claude_code.Path") as mock_path_cls,
+            patch(
+                "cli_agent_orchestrator.providers.claude_code.stat.S_IMODE",
+                side_effect=OSError("stat failed"),
+            ) as mock_imode,
+        ):
+            mock_home = MagicMock()
+            mock_path_cls.home.return_value = mock_home
+            mock_home.__truediv__ = MagicMock(
+                return_value=MagicMock(__truediv__=MagicMock(return_value=settings_file))
+            )
+
+            ClaudeCodeProvider._ensure_skip_bypass_prompt_setting()
+
+        assert mock_imode.called, "the mode probe never ran; the fallback was not exercised"
+        result = json.loads(settings_file.read_text())
+        assert result["skipDangerousModePermissionPrompt"] is True
+        assert stat.S_IMODE(settings_file.stat().st_mode) == 0o600
+
     def test_ensure_skip_bypass_prompt_creates_file(self, tmp_path):
         """Test that settings file is created when it doesn't exist."""
         settings_file = tmp_path / ".claude" / "settings.json"
