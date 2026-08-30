@@ -38,6 +38,22 @@ class TestLoadSkillImpl:
         )
 
     @patch("cli_agent_orchestrator.mcp_server.server.requests.get")
+    def test_traversal_name_is_percent_encoded_into_the_skills_route(self, mock_get):
+        """A traversal name must stay inside /skills/ instead of normalizing away from it."""
+        from cli_agent_orchestrator.mcp_server.server import _load_skill_impl
+
+        response = MagicMock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"content": "x"}
+        mock_get.return_value = response
+
+        _load_skill_impl("../terminals")
+
+        mock_get.assert_called_once_with(
+            "http://127.0.0.1:9889/skills/..%2Fterminals", timeout=_mcp_timeout()
+        )
+
+    @patch("cli_agent_orchestrator.mcp_server.server.requests.get")
     def test_returns_error_dict_for_404(self, mock_get):
         """A 404 response should surface the API detail message."""
         from cli_agent_orchestrator.mcp_server.server import _load_skill_impl

@@ -5,6 +5,7 @@ import os
 import re
 import time
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from urllib.parse import quote
 
 import requests
 from fastmcp import FastMCP
@@ -681,7 +682,9 @@ def _extract_error_detail(response: requests.Response, fallback: str) -> str:
 def _load_skill_impl(name: str) -> Union[str, Dict[str, Any]]:
     """Fetch a skill body from cao-server and return content or a structured error."""
     try:
-        response = requests.get(f"{API_BASE_URL}/skills/{name}", timeout=_mcp_timeout())
+        response = requests.get(
+            f"{API_BASE_URL}/skills/{quote(name, safe='')}", timeout=_mcp_timeout()
+        )
         response.raise_for_status()
         return response.json()["content"]
     except requests.HTTPError as exc:
