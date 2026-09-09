@@ -1185,6 +1185,101 @@ class TestCodexRenderedScreenStatusDetection:
         assert provider.get_status_from_screen(screen_lines) == TerminalStatus.COMPLETED
 
 
+_LIVE_PROGRESS_SCREEN = (
+    "› Verify the work in /work/project\n"
+    '• Called cao-mcp-server.load_skill({"name":"cli-tools"})\n'
+    "• Working (24s • esc to interrupt)\n"
+    "\n"
+    "› Write tests for @filename\n"
+    "\n"
+    "  gpt-5.6-sol max · /work/evidence"
+)
+
+_GENUINELY_IDLE_SCREEN = "› Write tests for @filename\n\n  gpt-5.6-sol max · /work/evidence"
+
+
+class TestCodexDeferredStartDirectProbe:
+    """The deferred-init retry loop polls the event-driven status cache. When that
+    cache lags, a Codex worker that is already processing gets re-delivered to and
+    torn down. terminal_service already has the live capture-pane escape hatch; it
+    is gated on the provider opting in, and Codex did not.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "screen, started, resubmitted",
+        [(_LIVE_PROGRESS_SCREEN, True, False), (_GENUINELY_IDLE_SCREEN, False, True)],
+        ids=["live-progress-is-not-resubmitted", "idle-control-still-resubmits"],
+    )
+    @patch("cli_agent_orchestrator.services.terminal_service.send_special_key")
+    @patch("cli_agent_orchestrator.services.terminal_service.send_input")
+    @patch("cli_agent_orchestrator.services.terminal_service.get_output")
+    @patch("cli_agent_orchestrator.services.terminal_service.get_terminal_metadata")
+    @patch(
+        "cli_agent_orchestrator.services.terminal_service.wait_until_status",
+        new_callable=AsyncMock,
+    )
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    async def test_direct_probe_decides_whether_to_resubmit(
+        self,
+        mock_backend,
+        mock_wait,
+        mock_meta,
+        mock_get_output,
+        mock_send_input,
+        mock_send_key,
+        screen,
+        started,
+        resubmitted,
+    ):
+        from cli_agent_orchestrator.services.terminal_service import (
+            _confirm_worker_started_or_resubmit,
+        )
+
+        # The cache never leaves IDLE, which is the failure being reproduced.
+        mock_wait.return_value = False
+        mock_meta.return_value = {
+            "tmux_session": "cao-session",
+            "tmux_window": "verifier_codex-155e",
+        }
+        mock_backend.get_history.return_value = screen
+        mock_backend.get_native_status.return_value = None
+        mock_get_output.return_value = screen
+        provider = CodexProvider("test1234", "cao-session", "verifier_codex-155e")
+
+        result = await _confirm_worker_started_or_resubmit(
+            "test1234",
+            "independently verify the work in /work/project",
+            None,
+            "super123",
+            OrchestrationType.ASSIGN,
+            provider=provider,
+        )
+
+        assert result is started
+        assert (mock_send_input.called or mock_send_key.called) is resubmitted
+
+
+class TestCodexOpenBulletProgress:
+    """Codex marks the in-progress row with the open bullet and completed rows with
+    the solid one; only the solid form was recognised.
+    """
+
+    def test_open_bullet_progress_row_is_processing(self):
+        screen_lines = [
+            "› Verify the work in /work/project",
+            "◦ Reviewing approval request (21s • esc to interrupt)",
+            "  MCP load_skill on cao-mcp-server",
+            "",
+            "› Write tests for @filename",
+            "",
+            "  gpt-5.6-sol max · /work/evidence",
+        ]
+        provider = CodexProvider("test1234", "test-session", "window-0")
+
+        assert provider.get_status_from_screen(screen_lines) == TerminalStatus.PROCESSING
+
+
 class TestCodexBulletFormatStatusDetection:
     """Tests for Codex's real interactive output format using › prompt and • bullets."""
 
