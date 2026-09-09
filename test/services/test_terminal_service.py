@@ -7,6 +7,7 @@ import pytest
 from cli_agent_orchestrator.services.terminal_service import (
     exit_terminal_cli,
     get_working_directory,
+    restore_existing_terminals,
     send_special_key,
 )
 
@@ -271,3 +272,68 @@ class TestExitTerminalCli:
         mock_pm.get_provider.return_value = None
         with pytest.raises(ValueError, match="Provider not found"):
             exit_terminal_cli("deadbeef")
+
+
+class TestRestoreExistingTerminals:
+    """Reader enrollment happens only in create_terminal, so a restarted server
+    leaves surviving panes unmonitored while they still report pane_pipe=1."""
+
+    @patch(f"{_TS}.status_monitor")
+    @patch(f"{_TS}.fifo_manager")
+    @patch(f"{_TS}.list_terminals_by_session")
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_reattaches_survivor_in_safe_order(self, mock_backend, mock_list, mock_fifo, mock_sm):
+        calls = []
+        mock_backend.supports_event_inbox.return_value = False
+        mock_backend.list_sessions.return_value = [{"id": "cao-session", "name": "cao-session"}]
+        mock_backend.stop_pipe_pane.side_effect = lambda *a, **k: calls.append("stop")
+        mock_backend.pipe_pane.side_effect = lambda *a, **k: calls.append("start")
+        mock_backend.get_history.side_effect = lambda *a, **k: (
+            calls.append("capture") or "› idle\n  gpt-5.6-sol max · /work/project"
+        )
+        mock_fifo.create_reader.side_effect = lambda *a, **k: calls.append("reader")
+        mock_sm.seed_snapshot.side_effect = lambda *a, **k: calls.append("seed")
+        mock_list.return_value = [
+            {"id": "surv1", "tmux_session": "cao-session", "tmux_window": "builder_codex-1234"}
+        ]
+
+        assert restore_existing_terminals() == 1
+
+        assert calls == ["stop", "capture", "seed", "reader", "start"]
+        assert mock_fifo.create_reader.call_args.args[0] == "surv1"
+        kwargs = mock_fifo.create_reader.call_args.kwargs
+        assert callable(kwargs["pane_probe"]) and callable(kwargs["rearm"])
+        assert mock_sm.seed_snapshot.call_args.args[0] == "surv1"
+        assert "gpt-5.6-sol" in mock_sm.seed_snapshot.call_args.args[1]
+        mock_backend.send_keys.assert_not_called()
+        mock_backend.send_special_key.assert_not_called()
+
+    @patch(f"{_TS}.status_monitor")
+    @patch(f"{_TS}.fifo_manager")
+    @patch(f"{_TS}.list_terminals_by_session")
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_missing_window_is_skipped_without_stopping_the_rest(
+        self, mock_backend, mock_list, mock_fifo, mock_sm
+    ):
+        mock_backend.supports_event_inbox.return_value = False
+        mock_backend.list_sessions.return_value = [{"name": "cao-session"}]
+        mock_backend.get_history.side_effect = [
+            ValueError("Window not found"),
+            "› idle\n  gpt-5.6-sol max · /work/project",
+        ]
+        mock_list.return_value = [
+            {"id": "gone", "tmux_session": "cao-session", "tmux_window": "dead-1"},
+            {"id": "alive", "tmux_session": "cao-session", "tmux_window": "live-1"},
+        ]
+
+        assert restore_existing_terminals() == 1
+        assert mock_fifo.create_reader.call_args.args[0] == "alive"
+        assert mock_sm.seed_snapshot.call_args.args[0] == "alive"
+
+    @patch(f"{_TS}.fifo_manager")
+    @patch("cli_agent_orchestrator.backends.registry._backend")
+    def test_event_inbox_backend_is_untouched(self, mock_backend, mock_fifo):
+        mock_backend.supports_event_inbox.return_value = True
+
+        assert restore_existing_terminals() == 0
+        mock_fifo.create_reader.assert_not_called()

@@ -127,7 +127,11 @@ from cli_agent_orchestrator.services.profile_search import (
 )
 from cli_agent_orchestrator.services.status_monitor import status_monitor
 from cli_agent_orchestrator.services.step_output_store import _validate_key_part
-from cli_agent_orchestrator.services.terminal_service import OutputMode, TerminalInputBlockedError
+from cli_agent_orchestrator.services.terminal_service import (
+    OutputMode,
+    TerminalInputBlockedError,
+    restore_existing_terminals,
+)
 from cli_agent_orchestrator.telemetry import init_telemetry, shutdown_telemetry
 from cli_agent_orchestrator.utils.agent_profiles import load_agent_profile, resolve_provider
 from cli_agent_orchestrator.utils.logging import install_access_log_redaction, setup_logging
@@ -642,6 +646,14 @@ async def lifespan(app: FastAPI):
     log_writer_task = asyncio.create_task(log_writer.run())
     inbox_service_task = asyncio.create_task(inbox_service.run(registry))
     logger.info("Event bus consumers started (StatusMonitor, LogWriter, InboxService)")
+
+    # Panes that outlived the previous server have no FIFO reader. Yield once so
+    # the consumer tasks above actually subscribe, then re-attach off the loop.
+    await asyncio.sleep(0)
+    try:
+        await asyncio.to_thread(restore_existing_terminals)
+    except Exception:
+        logger.exception("Restoring surviving terminals failed; continuing startup")
 
     # Start ApprovalBridge when AG-UI surface is enabled
     approval_bridge_task: Optional[asyncio.Task] = None

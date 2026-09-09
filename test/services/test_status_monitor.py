@@ -451,3 +451,107 @@ class TestProcessChunkBufferTruncation:
         sm_large._detect_status = lambda tid, buf: TerminalStatus.UNKNOWN
         sm_large._process_chunk("t1", payload)
         assert "MARKER" in sm_large.get_buffer("t1")
+
+
+_SM = "cli_agent_orchestrator.services.status_monitor"
+
+_QUIET_COMPLETED_SCREEN = (
+    "› Summarise the change\n"
+    "• The parser now rejects empty input\n"
+    "\n"
+    "› Improve documentation in @filename\n"
+    "\n"
+    "  gpt-5.6-sol max · /work/project"
+)
+
+_WORKING_SCREEN = (
+    "› Summarise the change\n"
+    "• Working (3s • esc to interrupt)\n"
+    "\n"
+    "› Improve documentation in @filename\n"
+    "\n"
+    "  gpt-5.6-sol max · /work/project"
+)
+
+
+def _codex_provider():
+    from cli_agent_orchestrator.providers.codex import CodexProvider
+
+    return CodexProvider("t-surv", "cao-session", "builder_codex-1234")
+
+
+class TestSeedSnapshot:
+    """A survivor re-attached after a server restart takes its status from the
+    viewport it is already showing, with nobody touching the keyboard."""
+
+    @patch(f"{_SM}.bus")
+    @patch(f"{_SM}.CAO_PYTE_STATUS", True)
+    @patch(f"{_SM}.provider_manager")
+    def test_quiet_screen_seeds_real_status_without_publishing(self, mock_pm, mock_bus):
+        mock_pm.get_provider.return_value = _codex_provider()
+        sm = StatusMonitor()
+
+        seeded = sm.seed_snapshot("t-surv", _QUIET_COMPLETED_SCREEN)
+
+        assert seeded == TerminalStatus.COMPLETED
+        assert sm._last_status["t-surv"] == TerminalStatus.COMPLETED
+        mock_bus.publish.assert_not_called()
+
+    @patch(f"{_SM}.bus")
+    @patch(f"{_SM}.CAO_PYTE_STATUS", True)
+    @patch(f"{_SM}.provider_manager")
+    def test_partial_redraw_after_seed_reaches_completed(self, mock_pm, mock_bus):
+        """Only the spinner row is repainted; prompt and footer exist solely in
+        the seeded screen. Without a seeded screen the composite is a fragment
+        and never reads COMPLETED. No input is faked."""
+        mock_pm.get_provider.return_value = _codex_provider()
+        sm = StatusMonitor()
+        sm.seed_snapshot("t-surv", _WORKING_SCREEN)
+        assert sm._last_status["t-surv"] == TerminalStatus.PROCESSING
+
+        sm._process_chunk("t-surv", "\x1b[2;1H• The parser now rejects empty input\x1b[K")
+
+        assert sm._last_status["t-surv"] == TerminalStatus.COMPLETED
+
+    @patch(f"{_SM}.bus")
+    @patch(f"{_SM}.CAO_PYTE_STATUS", True)
+    @patch(f"{_SM}.provider_manager")
+    def test_unrecognisable_screen_stays_unknown(self, mock_pm, mock_bus):
+        mock_pm.get_provider.return_value = _codex_provider()
+        sm = StatusMonitor()
+
+        seeded = sm.seed_snapshot("t-surv", "\n\n")
+
+        assert seeded == TerminalStatus.UNKNOWN
+        assert "t-surv" not in sm._last_status
+        mock_bus.publish.assert_not_called()
+
+    @patch(f"{_SM}.bus")
+    @patch(f"{_SM}.CAO_PYTE_STATUS", True)
+    @patch(f"{_SM}.provider_manager")
+    def test_broken_provider_lookup_returns_unknown_without_publishing(self, mock_pm, mock_bus):
+        """A saved provider that cannot be rebuilt must not abort the caller:
+        restore_existing_terminals still has a reader and pipe to re-attach."""
+        mock_pm.get_provider.side_effect = RuntimeError("saved provider is unusable")
+        sm = StatusMonitor()
+
+        seeded = sm.seed_snapshot("t-surv", _QUIET_COMPLETED_SCREEN)
+
+        assert seeded == TerminalStatus.UNKNOWN
+        assert "t-surv" not in sm._last_status
+        mock_bus.publish.assert_not_called()
+
+    @patch(f"{_SM}.bus")
+    @patch(f"{_SM}.CAO_PYTE_STATUS", True)
+    @patch(f"{_SM}.provider_manager")
+    def test_seeded_completed_does_not_latch_out_a_real_busy_redraw(self, mock_pm, mock_bus):
+        """No notify_input_sent here on purpose: the new server never saw the
+        input that produced the stale ready viewport."""
+        mock_pm.get_provider.return_value = _codex_provider()
+        sm = StatusMonitor()
+        sm.seed_snapshot("t-surv", _QUIET_COMPLETED_SCREEN)
+        assert sm._last_status["t-surv"] == TerminalStatus.COMPLETED
+
+        sm._process_chunk("t-surv", "\x1b[2;1H• Working (3s • esc to interrupt)\x1b[K")
+
+        assert sm._last_status["t-surv"] == TerminalStatus.PROCESSING

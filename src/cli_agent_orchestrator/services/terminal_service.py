@@ -34,6 +34,7 @@ from cli_agent_orchestrator.clients.database import create_terminal as db_create
 from cli_agent_orchestrator.clients.database import delete_terminal as db_delete_terminal
 from cli_agent_orchestrator.clients.database import (
     get_terminal_metadata,
+    list_terminals_by_session,
     update_last_active,
     update_terminal_shell_command,
 )
@@ -763,6 +764,70 @@ async def _confirm_worker_started_or_resubmit(
             return True
 
     return False
+
+
+def restore_existing_terminals() -> int:
+    """Re-attach monitoring to terminals that outlived a previous server process.
+
+    Reader enrollment and pipe-pane setup happen only in create_terminal, so a
+    restarted server leaves surviving panes unmonitored: the pane still reports
+    pane_pipe=1 while nothing reads its FIFO. Per terminal the stale pipe is
+    stopped first (a writer blocked on the FIFO would otherwise resume the moment
+    a reader opens it), then the viewport is captured, the status seeded, the
+    reader created, and pipe-pane started. A bare pipe_pane would toggle the
+    stale pipe OFF, so the watchdog rearm callback keeps doing stop-then-start.
+
+    No keystrokes, no provider initialize(), no task re-delivery, and records for
+    panes that are gone are left alone. Output produced while unmonitored is not
+    recovered. Returns the number re-attached.
+    """
+    backend = get_backend()
+    if backend.supports_event_inbox():
+        return 0
+
+    restored = 0
+    for session in backend.list_sessions():
+        session_name = session.get("name") or ""
+        if not session_name:
+            continue
+        for metadata in list_terminals_by_session(session_name):
+            terminal_id = metadata["id"]
+            window_name = metadata["tmux_window"]
+            fifo_path = str(FIFO_DIR / f"{terminal_id}.fifo")
+
+            def _probe_pane(s=session_name, w=window_name) -> str:
+                return get_backend().get_history(s, w, tail_lines=PIPE_LIVENESS_TAIL_LINES)
+
+            def _rearm_pipe(s=session_name, w=window_name, p=fifo_path) -> None:
+                get_backend().stop_pipe_pane(s, w)
+                get_backend().pipe_pane(s, w, p)
+
+            try:
+                backend.stop_pipe_pane(session_name, window_name)
+                snapshot = backend.get_history(session_name, window_name, tail_lines=0)
+            except Exception:
+                logger.info(
+                    "Not restoring %s: window %s:%s is unavailable",
+                    terminal_id,
+                    session_name,
+                    window_name,
+                )
+                continue
+
+            try:
+                status_monitor.seed_snapshot(terminal_id, snapshot)
+                fifo_manager.create_reader(
+                    terminal_id, pane_probe=_probe_pane, rearm=_rearm_pipe
+                )
+                backend.pipe_pane(session_name, window_name, fifo_path)
+            except Exception:
+                logger.exception("Failed to restore monitoring for %s", terminal_id)
+                continue
+            restored += 1
+
+    if restored:
+        logger.info("Restored monitoring for %d surviving terminal(s)", restored)
+    return restored
 
 
 def _schedule_deferred_init(

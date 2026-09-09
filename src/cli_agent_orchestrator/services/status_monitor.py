@@ -162,7 +162,9 @@ class StatusMonitor:
 
         self._schedule_screen_detection(terminal_id, provider)
 
-    def _apply_detection(self, terminal_id: str, detected: TerminalStatus) -> None:
+    def _apply_detection(
+        self, terminal_id: str, detected: TerminalStatus, publish: bool = True
+    ) -> None:
         """Apply the sticky-latch rules to a freshly detected status and publish
         on change. Shared by the raw and pyte detection paths.
 
@@ -221,6 +223,11 @@ class StatusMonitor:
 
         # Publish outside the lock — subscribers must never be able to
         # re-enter StatusMonitor while the latch state is mid-update.
+        # seed_snapshot passes publish=False: adopting the status a pane already
+        # showed is an observation, not a transition, and subscribers act on
+        # transitions (InboxService delivers pending messages on IDLE/COMPLETED).
+        if not publish:
+            return
         bus.publish(f"terminal.{terminal_id}.status", {"status": detected.value})
         logger.info(f"Terminal {terminal_id} status changed: {detected.value}")
 
@@ -593,6 +600,52 @@ class StatusMonitor:
         """Get accumulated output buffer for a terminal."""
         with self._lock:
             return self._buffers.get(terminal_id, "")
+
+    def seed_snapshot(self, terminal_id: str, output: str) -> TerminalStatus:
+        """Adopt the status a pane is already showing, from a captured viewport.
+
+        Used when monitoring is re-attached to a terminal that outlived a server
+        process; a quiet survivor emits nothing, so the event-driven pipeline
+        would leave it UNKNOWN indefinitely. The captured rows are painted into
+        the terminal's pyte screen with absolute positioning, so a later partial
+        redraw composites onto the same coordinates the pane shows. An existing
+        screen is never overwritten, and nothing is published.
+        """
+        try:
+            provider = provider_manager.get_provider(terminal_id)
+            if provider is None:
+                return TerminalStatus.UNKNOWN
+            use_screen = CAO_PYTE_STATUS and getattr(
+                provider, "supports_screen_detection", False
+            )
+            if use_screen:
+                with self._lock:
+                    if terminal_id not in self._screens:
+                        rows = output.splitlines()
+                        painted = "".join(
+                            f"\x1b[{row};1H{line}" for row, line in enumerate(rows, start=1)
+                        )
+                        self._feed_screen_locked(terminal_id, painted)
+                detected = self._detect_screen(terminal_id, provider)
+            else:
+                detected = provider.get_status(output)
+        except Exception:
+            logger.exception("Error seeding status for %s", terminal_id)
+            return TerminalStatus.UNKNOWN
+        if detected == TerminalStatus.UNKNOWN:
+            logger.info("Seeded viewport for %s is unrecognisable; leaving UNKNOWN", terminal_id)
+            return TerminalStatus.UNKNOWN
+        state_buffer_max = get_server_settings()["state_buffer_max"]
+        with self._lock:
+            self._buffers[terminal_id] = output[-state_buffer_max:]
+        self._apply_detection(terminal_id, detected, publish=False)
+        with self._lock:
+            if detected in _STICKY_READY_STATUSES:
+                # This server never saw the input behind a ready viewport, so
+                # nothing armed the revert; without this a stale completed box
+                # latches out the first genuine PROCESSING.
+                self._allow_processing_revert[terminal_id] = True
+            return self._last_status.get(terminal_id, TerminalStatus.UNKNOWN)
 
 
 # Module-level singleton

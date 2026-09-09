@@ -112,6 +112,7 @@ def _patched_lifespan(backend: object, tasks: list):
             )
         )
         patch_main("cleanup_old_data")
+        patch_main("restore_existing_terminals")
         patch_main("flow_daemon", new=_fake_flow_daemon)
         patch_main("opencode_inbox_delivery_daemon", new=_fake_opencode_daemon)
 
